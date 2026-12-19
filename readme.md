@@ -7,14 +7,14 @@ embeds the included files.
 
 In your content files:
 
-```exclude
+```html
 <!-- include [RELATIVE_PATH or PUBLIC_URL][#ANCHOR] -->
 ```
 
 The optional `#anchor` allows including fragments of files. Anchors are 
 defined as:
 
-```exclude
+```html
 <!-- #ANCHOR -->
 ```
 
@@ -22,7 +22,7 @@ with an optional "closing" anchor defined exactly the same as the starting one.
 If there is no closing anchor, the included content is from anchor declaration
 to the end of the file. For example:
 
-```exclude
+```markdown
 <!-- #badges -->
 [...] //some shields.io badges you use everywhere
 <!-- #badges -->
@@ -30,20 +30,22 @@ to the end of the file. For example:
 
 Which can be included with:
 
-```exclude
+```markdown
 <!-- include common.md#badges -->
 ```
 
 You can exclude a file from processing by having as the first (or last) line:
 
-```exclude
+```html
 <!-- exclude -->
 ```
 
-To document include syntax without it being resolved, put examples in a 
-markdown code block with language `exclude`:
+Include directives inside fenced code blocks (such as ```` ```markdown ````,
+```` ```html ````, ```` ```exclude ````, or `~~~`) and inline code spans
+(such as `` `<!-- include path/to/file.md -->` ``) are ignored automatically
+so documentation can show the syntax without resolving or validating it:
 
-```exclude
+```markdown
 <!-- include path/to/file.md -->
 ```
 
@@ -114,7 +116,7 @@ you change any of the monitored files.
 
 You can include content from arbitrary external files with:
 
-```exclude
+```markdown
 <!-- include header.md -->
 
 # This my actual content

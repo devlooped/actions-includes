@@ -1,3 +1,167 @@
+function Protect-FencedCodeBlocks {
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string] $Content,
+        [Parameter(Mandatory)]
+        [string] $MaskPrefix,
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [System.Collections.Generic.List[string]] $Masked
+    )
+
+    $sb = [System.Text.StringBuilder]::new($Content.Length)
+    $openChar = $null
+    $openLen = 0
+    $openBlock = $null
+
+    foreach ($lineMatch in [regex]::Matches($Content, '[^\r\n]*(?:\r?\n|$)')) {
+        if ($lineMatch.Length -eq 0) {
+            continue
+        }
+
+        $lineWithEol = $lineMatch.Value
+        $line = $lineWithEol -replace '\r?\n$', ''
+        $eol = $lineWithEol.Substring($line.Length)
+
+        if ($null -eq $openChar) {
+            if ($line -match '^([ \t]*(?:>[ \t]*)*)([`~]{3,})(.*)$') {
+                $fence = $Matches[2]
+                $info = $Matches[3]
+                # CommonMark backtick fences cannot contain backticks in the info string;
+                # otherwise it is an inline code span (e.g. ```foo```) on a single line.
+                if ($fence[0] -ne '`' -or -not $info.Contains('`')) {
+                    $openChar = $fence[0]
+                    $openLen = $fence.Length
+                    $openBlock = [System.Text.StringBuilder]::new($lineWithEol)
+                    continue
+                }
+            }
+
+            [void]$sb.Append($lineWithEol)
+        } else {
+            if ($line -match '^[ \t]*(?:>[ \t]*)*([`~]{3,})[ \t]*$' -and
+                $Matches[1][0] -eq $openChar -and
+                $Matches[1].Length -ge $openLen) {
+                [void]$openBlock.Append($line)
+                $index = $Masked.Count
+                [void]$Masked.Add($openBlock.ToString())
+                [void]$sb.Append("$MaskPrefix$index -->$eol")
+                $openChar = $null
+                $openLen = 0
+                $openBlock = $null
+            } else {
+                [void]$openBlock.Append($lineWithEol)
+            }
+        }
+    }
+
+    # Unclosed fence masks through EOF (CommonMark-style).
+    if ($null -ne $openBlock) {
+        $index = $Masked.Count
+        [void]$Masked.Add($openBlock.ToString())
+        [void]$sb.Append("$MaskPrefix$index -->")
+    }
+
+    return $sb.ToString()
+}
+
+function Protect-InlineCodeSpans {
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string] $Content,
+        [Parameter(Mandatory)]
+        [string] $MaskPrefix,
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [System.Collections.Generic.List[string]] $Masked
+    )
+
+    $sb = [System.Text.StringBuilder]::new($Content.Length)
+    $len = $Content.Length
+    $i = 0
+
+    while ($i -lt $len) {
+        $c = $Content[$i]
+        if ($c -eq '\') {
+            if ($i + 1 -lt $len) {
+                [void]$sb.Append($Content, $i, 2)
+                $i += 2
+            } else {
+                [void]$sb.Append($c)
+                $i++
+            }
+            continue
+        }
+
+        if ($c -eq '`') {
+            $tickEnd = $i
+            while ($tickEnd -lt $len -and $Content[$tickEnd] -eq '`') {
+                $tickEnd++
+            }
+            $tickLen = $tickEnd - $i
+
+            $closeStart = -1
+            $closeEnd = -1
+            $k = $tickEnd
+            while ($k -lt $len) {
+                $kc = $Content[$k]
+                if ($kc -eq '`') {
+                    $runEnd = $k
+                    while ($runEnd -lt $len -and $Content[$runEnd] -eq '`') {
+                        $runEnd++
+                    }
+                    if (($runEnd - $k) -eq $tickLen) {
+                        $closeStart = $k
+                        $closeEnd = $runEnd
+                        break
+                    }
+                    $k = $runEnd
+                    continue
+                }
+
+                if ($kc -eq "`r" -or $kc -eq "`n") {
+                    # Inline code spans cannot cross a blank line (paragraph break).
+                    $next = if ($kc -eq "`r" -and ($k + 1) -lt $len -and $Content[$k + 1] -eq "`n") { $k + 2 } else { $k + 1 }
+                    while ($next -lt $len -and ($Content[$next] -eq ' ' -or $Content[$next] -eq "`t")) {
+                        $next++
+                    }
+                    if ($next -lt $len -and ($Content[$next] -eq "`r" -or $Content[$next] -eq "`n")) {
+                        break
+                    }
+                    $k = $next
+                    continue
+                }
+
+                $k++
+            }
+
+            if ($closeStart -ne -1) {
+                $index = $Masked.Count
+                [void]$Masked.Add($Content.Substring($i, $closeEnd - $i))
+                [void]$sb.Append("$MaskPrefix$index -->")
+                $i = $closeEnd
+            } else {
+                [void]$sb.Append($Content, $i, $tickLen)
+                $i = $tickEnd
+            }
+            continue
+        }
+
+        $nextSpecial = $Content.IndexOfAny(@([char]'\', [char]'`'), $i)
+        if ($nextSpecial -eq -1) {
+            [void]$sb.Append($Content, $i, $len - $i)
+            break
+        }
+
+        [void]$sb.Append($Content, $i, $nextSpecial - $i)
+        $i = $nextSpecial
+    }
+
+    return $sb.ToString()
+}
+
 $include = $env:RESOLVE_INCLUDE ?? '*.md'
 $exclude = $env:RESOLVE_EXCLUDE ?? $null
 $recurse = [bool]::Parse($env:RESOLVE_RECURSE ?? "true")
@@ -14,45 +178,46 @@ $files = if ($recurse) {
 
 foreach ($file in $files) {
     Write-Output "Processing $file"
-    $content = ((Get-Content $file -Raw -Encoding UTF8) ?? '').Trim()
+    $content = ((Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8) ?? '').Trim()
     if ($content.StartsWith('<!-- exclude -->') -or $content.EndsWith('<!-- exclude -->')) {
         Write-Output "Excluding $file"
         continue
     }
 
-    # Mask ```exclude code blocks so their content is not processed.
-    # This allows documenting include syntax without resolving it.
-    $excludeBlocks = [System.Collections.Generic.List[string]]::new()
-    $content = [regex]::Replace($content, '(?m)^```exclude\s*\r?\n[\s\S]*?^```\s*$', {
-        param($match)
-        $index = $excludeBlocks.Count
-        [void]$excludeBlocks.Add($match.Value)
-        return "<!-- EXCLUDE_BLOCK_$index -->"
-    })
+    # Mask fenced code blocks and inline code spans so their content is not processed.
+    # This allows documenting include syntax without resolving or validating it.
+    $maskPrefix = "<!-- __EXCLUDE_BLOCK_$([guid]::NewGuid().ToString('N'))_"
+    $maskedBlocks = [System.Collections.Generic.List[string]]::new()
+    $content = Protect-FencedCodeBlocks -Content $content -MaskPrefix $maskPrefix -Masked $maskedBlocks
+    $content = Protect-InlineCodeSpans -Content $content -MaskPrefix $maskPrefix -Masked $maskedBlocks
 
-    $replacements = @{}
+    $replacements = [ordered]@{}
     foreach ($match in [regex]::Matches($content, '<!--\s?include (.*?)\s?-->')) {
         $includedPath = $match.Groups[1].Value.Trim()
         $fragment = $null
         if ($includedPath.Contains('#')) {
-            $fragment = '#' + $includedPath.Split('#')[1]
+            $fragment = '#' + $includedPath.Split('#', 2)[1]
             $includedPath = $includedPath.Substring(0, $includedPath.IndexOf('#'))
         }
 
         $isuri = [uri]::IsWellFormedUriString($includedPath, 'Absolute')
-        $includedFullPath = Join-Path (Get-ChildItem -Path $file).DirectoryName -ChildPath $includedPath
+        $includedFullPath = if (-not $isuri -and -not [string]::IsNullOrWhiteSpace($includedPath)) {
+            Join-Path $file.DirectoryName -ChildPath $includedPath
+        } else {
+            $null
+        }
 
-        if ((Test-Path $includedFullPath) -Or $isuri) {
-            $include = if ($isuri) {
+        if ($isuri -or ($includedFullPath -and (Test-Path -LiteralPath $includedFullPath -PathType Leaf))) {
+            $includeContent = if ($isuri) {
                 (Invoke-RestMethod $includedPath) ?? ''
             } else {
-                (Get-Content $includedFullPath -Raw -Encoding UTF8) ?? ''
+                (Get-Content -LiteralPath $includedFullPath -Raw -Encoding UTF8) ?? ''
             }
 
             # Resolve fragment specifier if present
             if ($fragment) {
                 $anchor = "<!-- $fragment -->"
-                $start = $include.IndexOf($anchor)
+                $start = $includeContent.IndexOf($anchor)
                 if ($start -eq -1) {
                     if ($validate) {
                         Write-Error "Referenced anchor $fragment not found in $includedPath"
@@ -61,22 +226,19 @@ foreach ($file in $files) {
                     }
                     continue
                 }
-                $include = $include.Substring($start)
-                $end = $include.IndexOf($anchor, $anchor.Length)
+                $includeContent = $includeContent.Substring($start)
+                $end = $includeContent.IndexOf($anchor, $anchor.Length)
                 if ($end -ne -1) {
-                    $include = $include.Substring(0, $end + $anchor.Length)
+                    $includeContent = $includeContent.Substring(0, $end + $anchor.Length)
                 }
             }
             # TODO: disable nested includes until we can properly support that scenario, and nested excludes
-            $include = $include -replace '<!--\s?include ','<!-- ' -replace '<!-- exclude -->', ''
+            $includeContent = $includeContent -replace '<!--\s?include ','<!-- ' -replace '<!-- exclude -->', ''
             # see if we already have a section we previously replaced
-            $existingRegex = "<!--\s?include $includedPath$fragment\s?-->[\s\S]*<!-- $includedPath$fragment -->"
-            $replacement = "<!-- include $includedPath$fragment -->`n$include`n<!-- $includedPath$fragment -->"
-            if ($content -match $existingRegex) {
-                $replacements[$existingRegex] = $replacement
-            } else {
-                $replacements["<!--\s?include $includedPath$fragment\s?-->"] = $replacement
-            }
+            $escapedTarget = [regex]::Escape("$includedPath$fragment")
+            $existingRegex = "<!--\s?include $escapedTarget\s?-->(?:(?:(?!<!--\s?include $escapedTarget\s?-->)[\s\S])*?<!-- $escapedTarget -->)?"
+            $replacement = "<!-- include $includedPath$fragment -->`n$includeContent`n<!-- $includedPath$fragment -->"
+            $replacements[$existingRegex] = $replacement
         } else {
             if ($validate) {
                 Write-Error "Included file $includedPath in $($file.Name) not found" 
@@ -88,22 +250,22 @@ foreach ($file in $files) {
 
     if ($replacements.Count -gt 0) {
         foreach ($replacement in $replacements.GetEnumerator()) {
-            #Write-Host "Replacing $($replacement.Key) with $($replacement.Value)"
-            $content = $content -replace $replacement.Key, $replacement.Value
+            $value = $replacement.Value
+            $content = [regex]::Replace($content, $replacement.Key, { param($m) $value })
         }
     }
 
-    # Restore masked ```exclude code blocks
-    for ($i = 0; $i -lt $excludeBlocks.Count; $i++) {
-        $content = $content.Replace("<!-- EXCLUDE_BLOCK_$i -->", $excludeBlocks[$i])
+    # Restore masked code blocks and inline code spans
+    for ($i = $maskedBlocks.Count - 1; $i -ge 0; $i--) {
+        $content = $content.Replace("$maskPrefix$i -->", $maskedBlocks[$i])
     }
 
     if ($replacements.Count -gt 0) {
         $content = $content.TrimEnd()
-        $actual = (Get-Content $file -Raw -Encoding UTF8).TrimEnd()
+        $actual = ((Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8) ?? '').TrimEnd()
         
         if ($content -ne $actual) {
-            Set-Content $file -Value $content.TrimEnd() -Encoding UTF8
+            Set-Content -LiteralPath $file.FullName -Value $content -Encoding UTF8
             Write-Output "Updated $($file.Name)"
         }
     }
